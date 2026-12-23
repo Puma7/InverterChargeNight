@@ -14,7 +14,8 @@ lieber das Auto laden willst.
 
 Die Zahl **Zielladestand überschreiben** ersetzt das Ziel des Planers bis zum Ende des Fensters.
 Sie wird auf ein ganzes Prozent gerundet und in deinem Min- und Max-SOC gehalten. In einem
-laufenden Fenster wirkt sie sofort, und sie übersteht einen Neustart.
+laufenden Fenster wirkt sie sofort, und sie übersteht einen Neustart. Für die Nacht gesetzt,
+wartet sie, solange davor `charge_to`, `block_discharge` oder die Hochpreis-Rettung läuft.
 
 ## Schnee-Nächte
 

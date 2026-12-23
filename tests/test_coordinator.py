@@ -415,6 +415,7 @@ def test_persist_state_round_trip_next_to_auto_efficiency_data(mock_hass):
         "is_enabled": False,
         "skip_next_until": None,
         "override_soc": 70.0,
+        "override_deferred_soc": None,
         "original_min_soc": 5.0,
         "initial_calculated_soc": 65.0,
         "original_ac_charge_power": 6000.0,

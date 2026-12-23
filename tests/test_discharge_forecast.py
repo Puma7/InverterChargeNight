@@ -52,6 +52,7 @@ def _make_coordinator(mock_hass, mock_config_entry, mode=MODE_MORNING_DISCHARGE,
         coord._skip_next_until = None
         coord._hands_off_until = None
         coord._adhoc_until = None
+        coord._override_deferred_soc = None
         coord._adhoc_reason = None
         coord._adhoc_target_soc = None
         coord._adhoc_allow_grid_charge = False

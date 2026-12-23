@@ -138,7 +138,8 @@ sie Unsinn, dann:
 - zählt es einen fehlgeschlagenen Schreibvorgang nie als erledigt und behält die gesicherten
   Einstellungen, bis das Aufräumen bestätigt werden kann;
 - zeigt es eine Benachrichtigung je Problem (*Kommunikation gestört*, *Verbindung
-  wiederhergestellt*) und zählt Vorfälle statt fehlgeschlagener Abfragen.
+  wiederhergestellt*), sobald es eine Minute dauert, und zählt Vorfälle statt fehlgeschlagener
+  Abfragen. Kürzere, wie der nächtliche Neustart eines Kostal um 03:10, stehen nur im Verlauf.
 
 Die Aktion `inverter_charge_night.communication_diagnostics` (*Kommunikationsdiagnose*) gibt den
 Kommunikationszustand und seinen Verlauf zurück, ohne das Gerät anzufassen.

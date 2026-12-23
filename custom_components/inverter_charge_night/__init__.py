@@ -4,6 +4,7 @@ import logging
 from datetime import timedelta
 from typing import Any
 
+from homeassistant.components import persistent_notification
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -346,10 +347,15 @@ async def async_remove_entry(hass: HomeAssistant, entry: InverterChargeNightConf
     The "inverter settings not fully restored" issue is persistent and names
     a reset action that no longer exists once the entry is gone (Codex on #36).
     """
-    ir.async_delete_issue(hass, DOMAIN, f"reset_incomplete_{entry.entry_id}")
-    ir.async_delete_issue(hass, DOMAIN, f"charge_limit_not_held_{entry.entry_id}")
-    ir.async_delete_issue(hass, DOMAIN, f"battery_not_charging_{entry.entry_id}")
-    ir.async_delete_issue(hass, DOMAIN, f"efficiency_sensors_{entry.entry_id}")
+    for issue in (
+        "reset_incomplete", "charge_limit_not_held", "battery_not_charging", "efficiency_sensors",
+        "discharge_block_without_backup", "pv_yield_shortfall", "active_range_expired",
+    ):
+        ir.async_delete_issue(hass, DOMAIN, f"{issue}_{entry.entry_id}")
+    persistent_notification.async_dismiss(
+        hass, f"inverter_charge_night_{entry.entry_id}_communication"
+    )
+    persistent_notification.async_dismiss(hass, f"icn_pv_yield_{entry.entry_id}")
     # What the entry learned about this house (plan 018) goes with it
     store: Store[dict[str, Any]] = Store(
         hass, LEARNING_STORE_VERSION, f"{DOMAIN}.learning.{entry.entry_id}"

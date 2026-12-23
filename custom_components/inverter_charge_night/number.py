@@ -80,6 +80,9 @@ class MinSOCOverrideNumber(InverterChargeNightEntity, NumberEntity):
 
         value = clamped_value
         self.coordinator.override_soc = value
+        if not self.coordinator.is_active:
+            # Set ahead of the window it is meant for: kept until that opens
+            self.coordinator._override_deferred_soc = value
         self.coordinator.target_reached = False
         # Lowering the target by hand has to free the discharge-block floor too,
         # or the battery stays blocked at the old level until the window ends.

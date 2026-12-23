@@ -317,6 +317,10 @@ LIMIT_FEEDBACK_WAIT_S = 12
 # third of it is left for the write and the event loop (Codex on #38).
 KOSTAL_MODBUS_TIMEOUT_MIN_S = 30
 CHARGE_LIMIT_KEEPALIVE_S = 20
+# KostalKore's last_command_outcome of a command the BMS currently undercuts
+KORE_COMMAND_LIMITED = "limited"
+# How long an outage lasts before it is worth a notice
+COMMUNICATION_NOTICE_GRACE = timedelta(seconds=60)
 # Only controls whose value lapses are kept alive: a persistent setting written
 # every 20 s all night is traffic and wear for nothing (Codex on #38)
 EXPIRING_LIMIT_PLATFORMS = frozenset({"kostal_kore"})
@@ -603,6 +607,9 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._window_check_task: asyncio.Task[None] | None = None
         self._last_soc_set: float | None = None
         self.override_soc: float | None = None
+        # An override set for the night while an ad-hoc window comes first: it
+        # neither moves that window's target nor is used up by it.
+        self._override_deferred_soc: float | None = None
         # Snow on the modules: the next N windows charge to the user maximum,
         # ignoring the forecast. Counts down at every window end.
         self._pv_yield_notice: tuple[str, str] | None = None
@@ -693,6 +700,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._min_soc_write_lock = asyncio.Lock()
         self._ac_charge_limit_write_lock = asyncio.Lock()
         self._backup_mode_listener: CALLBACK_TYPE | None = None
+        self._backup_grace_unsub: CALLBACK_TYPE | None = None
         self.auto_efficient_charge = entry.data.get(CONF_AUTO_EFFICIENT_CHARGE, False)
         self._auto_test_active = False
         self._auto_test_power_w: int | None = None
@@ -941,7 +949,14 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if faults and force_id:
             force = self.hass.states.get(force_id)
             stopped = stopped and force is not None and force.state == "off"
-        announce = health.observe(faults, dt_util.now(), stopped)
+        before = health.faults
+        # The stop below is immediate; only the notice waits. Kostal's internal
+        # restart at 03:10 lasts some fifteen seconds and raised two notices
+        # every night. An unconfirmed write is nothing that passes by itself.
+        announce = health.observe(
+            faults, dt_util.now(), stopped,
+            grace=timedelta(0) if "write_unconfirmed" in faults else COMMUNICATION_NOTICE_GRACE,
+        )
         if announce:
             from homeassistant.components import persistent_notification
             persistent_notification.async_create(
@@ -951,7 +966,9 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 notification_id=f"inverter_charge_night_{self.entry.entry_id}_communication",
             )
             _LOGGER.warning("Communication status: %s; HA grid-charge-off feedback: %s", faults or "recovered", stopped)
-        if announce or faults:
+        elif before != health.faults:
+            _LOGGER.info("Brief communication change, no notice: %s", faults or "recovered")
+        if announce or faults or before != health.faults:
             self._persist_state()
         return [fault for fault in faults if fault != "write_unconfirmed"]
 
@@ -969,6 +986,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             **({"communication": self._communication.snapshot()} if self._communication is not None else {}),
             "skip_next_until": self._skip_next_until.isoformat() if self._skip_next_until else None,
             "override_soc": self.override_soc,
+            "override_deferred_soc": self._override_deferred_soc,
             "original_min_soc": self.original_min_soc,
             # The window target only matters while a window is active; a stale
             # value must never be taken for a restart during a window.
@@ -1057,6 +1075,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(sign, (int, float)) and not isinstance(sign, bool) and sign in (1, -1)
             }
         self.override_soc = self._restore_soc(state, "override_soc")
+        self._override_deferred_soc = self._restore_soc(state, "override_deferred_soc")
         self.original_min_soc = self._restore_soc(state, "original_min_soc")
         self.initial_calculated_soc = self._restore_soc(state, "initial_calculated_soc")
         self._original_ac_charge_power = _as_float(state.get("original_ac_charge_power"))
@@ -1160,6 +1179,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # It is over; the window end below resets the inverter, and
                     # a pending reset was persisted with it.
                     _LOGGER.info("The persisted ad-hoc window ended during downtime")
+                    self.override_soc = self._override_deferred_soc
 
         hands_off_raw = state.get("hands_off_until")
         if isinstance(hands_off_raw, str):
@@ -1228,6 +1248,19 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The attempts already spent stay spent (restored with the state).
         self._schedule_reset_retry()
 
+    def _full_charge_forced(self) -> bool:
+        """Whether this window charges to the user maximum whatever the plan says.
+
+        Snow nights and a dark day are about the coming night. An ad-hoc window
+        carries its own target: a snow night made every ``block_discharge`` in
+        the afternoon buy the battery full (review of 3.14.8).
+        """
+        return (
+            not self.is_discharge_mode
+            and self._adhoc_until is None
+            and (self.snow_nights > 0 or self._automatic_pv_shortfall_active())
+        )
+
     def _automatic_pv_shortfall_active(self) -> bool:
         return bool(self.config.get(CONF_AUTO_PV_SHORTFALL)) and self._adhoc_until is None and self._pv_yield.active_for(
             self._window_end_datetime(dt_util.now()).date()
@@ -1289,7 +1322,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         to charge to the user maximum would reach its target instantly and do
         nothing at all, so the counter is ignored (and not counted down) there.
         """
-        if (self.snow_nights > 0 or self._automatic_pv_shortfall_active()) and not self.is_discharge_mode:
+        if self._full_charge_forced():
             user_max_soc = float(self.config.get(CONF_USER_MAX_SOC, DEFAULT_MAX_SOC))
             if self.override_soc is not None and self.override_soc != user_max_soc:
                 _LOGGER.debug(
@@ -1859,8 +1892,10 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ends after that day's sunrise - a morning discharge window, or a night
         window ending after sunrise in spring - it points at *tomorrow's*
         sunrise. Using it would make the planner bridge a whole day. The
-        sunrise is therefore shifted back onto the calendar day of
-        ``window_end``, the same solar day the forecast entity is chosen for.
+        sunrise is therefore shifted onto the calendar day of ``window_end``,
+        the same solar day the forecast entity is chosen for. Between a window's
+        end and that morning's sunrise it goes the other way: the next window
+        ends tomorrow, and today's sunrise would lie a day before it.
 
         Without a usable sun entity the sunrise is assumed two hours after the
         window end and the sunset ten hours after that; this is logged as a
@@ -1875,9 +1910,11 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             sunrise = self._align_tz(rising, now) if rising else None
             sunset = self._align_tz(setting, now) if setting else None
             if sunrise is not None:
-                # At most one day to go back: next_rising is less than 24 h away.
+                # One day at most either way: next_rising is less than 24 h away.
                 while sunrise.date() > window_end.date():
                     sunrise -= timedelta(days=1)
+                if sunrise.date() < window_end.date():
+                    sunrise += timedelta(days=1)
         if sunrise is None or sunset is None:
             if sunrise is None:
                 sunrise = window_end + timedelta(hours=2)
@@ -4419,6 +4456,26 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return value * 1000.0  # as _get_power_w reads the state (Codex on #48)
         return _charge_limit_in_w(state, value)
 
+    def _ac_limit_setting_w(self, entity_id: str, reading_w: float) -> float:
+        """The charge limit that is set, from a reading of the one in effect.
+
+        On a Kostal 1038 reads what the battery is allowed right now: the BMS
+        lowers it near full and in the cold, and at rest it is about 50 W.
+        Captured as the user's value, such a reading would be written back at
+        the window end and hold the battery down through the day. KORE's record
+        of the last command says what was set; without one, a reading only a
+        resting battery gives means no limit, for which the control's maximum
+        stands (see ``_ac_limit_reads_restored``).
+        """
+        commanded = self._commanded_ac_charge_limit_w(entity_id)
+        if commanded is not None:
+            return max(reading_w, commanded)
+        maximum_w = self._control_max_w(entity_id)
+        if (reading_w < KEEPALIVE_IDLE_W and maximum_w is not None
+                and self._charge_limit_expires()):
+            return max(reading_w, maximum_w)
+        return reading_w
+
     def _ac_charge_limit_target(self) -> tuple[str, str] | None:
         """Return (entity_id, domain) of the AC charge limit entity, or None if unusable."""
         entity_id = self.config.get(CONF_CHARGE_POWER_ENTITY)
@@ -4762,6 +4819,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     entity_id,
                 )
                 return False
+            current_w = self._ac_limit_setting_w(entity_id, current_w)
             self._original_ac_charge_power = current_w
             _LOGGER.info("Stored original AC charge limit: %.0f W", current_w)
             self._persist_state()
@@ -4875,7 +4933,10 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 or feedback.state != before_value
                 or getattr(feedback, "last_reported", None) != before_reported
             )
-            return fresh and self._ac_limit_reads_restored(entity_id, state, original_w)
+            return fresh and (
+                self._ac_limit_reads_restored(entity_id, state, original_w)
+                or self._ac_limit_restored_but_lowered(entity_id, feedback, original_w)
+            )
 
         if confirmed():
             return True
@@ -4912,6 +4973,23 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if value_w is None or value_w < target_w - PLANNED_POWER_WRITE_THRESHOLD_W:
             return False
         return open_ended or value_w <= target_w + PLANNED_POWER_WRITE_THRESHOLD_W
+
+    def _ac_limit_restored_but_lowered(self, entity_id: str, state: Any, original_w: float) -> bool:
+        """True when KORE accepted the restore and the BMS allows less right now.
+
+        Only after a write that went through: KORE raises when the inverter
+        ignored it, and marks one that reads lower for the battery's own
+        reasons ``limited``. The register then never reads the original, and
+        the restore was repeated and reported as failed.
+        """
+        attributes = getattr(state, "attributes", None) or {}
+        if attributes.get("last_command_outcome") != KORE_COMMAND_LIMITED:
+            return False
+        commanded = self._commanded_ac_charge_limit_w(entity_id)
+        high_w = self._control_max_w(entity_id)
+        target_w = min(original_w, high_w) if high_w is not None else original_w
+        return (commanded is not None
+                and abs(commanded - target_w) <= PLANNED_POWER_WRITE_THRESHOLD_W)
 
     async def _ac_limit_already_restored(self, entity_id: str, state: Any, original_w: float) -> bool:
         """True when a fresh reading already shows the original - then nothing is written.
@@ -4982,7 +5060,8 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if unit and unit not in ("kw", "kilowatt", "kilowatts", "w", "watt", "watts"):
             _LOGGER.error("Refusing an absolute charge limit with incompatible unit %s", unit)
             return
-        scale = 1000.0 if unit in ("kw", "kilowatt", "kilowatts") else 1.0
+        # The AC limit's inference: no unit and a maximum below 1000 is kilowatts
+        scale = self._entity_value_as_w(state, 1.0)
 
         if self._original_absolute_charge_power is None:
             current = (
@@ -6628,8 +6707,16 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._on_window_end(dt_util.now())
                 return
 
+            handed_back = False
             if self._hands_off_until is not None:
-                if dt_util.now() < self._hands_off_until:
+                # charge_to and block_discharge called after reset_inverter are a
+                # new request by hand: they run, the schedule stays away.
+                by_hand = (
+                    self._adhoc_until is not None
+                    and self._adhoc_reason == ADHOC_REASON_SERVICE
+                )
+                handed_back = dt_util.now() < self._hands_off_until
+                if handed_back and not by_hand:
                     # The reset_inverter action gave the inverter back for the
                     # rest of this window. Starting it again here would undo
                     # exactly what the caller asked for.
@@ -6640,9 +6727,10 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if self.is_active:
                         await self._on_window_end(dt_util.now())
                     return
-                _LOGGER.info("The window may be driven again")
-                self._hands_off_until = None
-                self._persist_state()
+                if not handed_back:
+                    _LOGGER.info("The window may be driven again")
+                    self._hands_off_until = None
+                    self._persist_state()
 
             if self._is_backup_active():
                 if self.is_active:
@@ -6661,7 +6749,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
 
             now_dt = dt_util.now()
-            in_window = self._scheduled_window_is_open(now_dt)
+            in_window = not handed_back and self._scheduled_window_is_open(now_dt)
 
             if self._adhoc_until is not None and (in_window or elapsed_seconds(now_dt, self._adhoc_until) >= 0):
                 # The configured window wins over an ad-hoc one: it has the
@@ -6805,6 +6893,8 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._lower_command_seen = None  # a stop seen last night is no stop of this window
         self.is_active = True
         self.target_reached = False
+        if self._adhoc_until is None:
+            self._override_deferred_soc = None  # this is the window it was kept for
         # This window owns the inverter now: a reset still pending from the
         # previous window is superseded by this window's end. The original
         # value it kept is not captured again (original_min_soc stays set).
@@ -6842,7 +6932,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _calculate_initial_soc(self) -> None:
         """Calculate and store the initial SOC for this charging period."""
-        if (self.snow_nights > 0 or self._automatic_pv_shortfall_active()) and not self.is_discharge_mode:
+        if self._full_charge_forced():
             # Snow on the modules: the forecast is wrong by definition, so it
             # is not read. Charge to the user maximum for this window.
             # Discharge windows are left alone (see current_target_soc).
@@ -7031,9 +7121,15 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.initial_calculated_soc = None
                 self.minimum_calculated_soc = None
                 self.override_soc = None
+                self._override_deferred_soc = None
                 self.last_plan = None
                 self._conflict_prices_source = None
                 self.planned_charge_power_w = None
+                self._clear_adhoc_window()
+                self._persist_state()
+            elif self._adhoc_until is not None:
+                # A window a restart interrupted and nothing took up again yet
+                self._clear_adhoc_window()
                 self._persist_state()
             self.operation_mode = mode
         finally:
@@ -7380,6 +7476,9 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._adhoc_target_soc = target_soc
         self._adhoc_allow_grid_charge = allow_grid_charge
         self._adhoc_floor_cap_soc = floor_cap_soc
+        # Set before this window, so meant for the night (review of 3.14.8)
+        self._override_deferred_soc = self.override_soc
+        self.override_soc = None
         _LOGGER.info(
             "Opening an ad-hoc window (%s) to %.1f%% until %s, grid charging %s",
             reason,
@@ -7390,13 +7489,25 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._on_window_start(now)
         if not self.is_active:
             # _on_window_start has its own refusals (skip next, date range).
-            self._adhoc_until = None
-            self._adhoc_reason = None
-            self._adhoc_target_soc = None
-            self._adhoc_allow_grid_charge = False
-            self._adhoc_floor_cap_soc = None
+            self._clear_adhoc_window()
+            self.override_soc = self._override_deferred_soc
+            self._persist_state()
             return False
         return True
+
+    def _clear_adhoc_window(self) -> None:
+        """Forget the ad-hoc window, its deadline first of all.
+
+        A deadline left behind is resumed as if a restart had interrupted the
+        window: switched off and on again inside it, the integration went back
+        to charging to a target nobody asked for any more (review of 3.14.8).
+        """
+        self._adhoc_until = None
+        self._adhoc_reason = None
+        self._adhoc_target_soc = None
+        self._adhoc_allow_grid_charge = False
+        self._adhoc_floor_cap_soc = None
+        self._rescue_stage = 0
 
     async def async_reset_inverter(self) -> bool:
         """Put the inverter back to the settings captured before the window.
@@ -7469,7 +7580,9 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             self._ending = False
         self.target_reached = False
+        self._clear_adhoc_window()
         self.override_soc = None
+        self._override_deferred_soc = None
         self.initial_calculated_soc = None
         self.minimum_calculated_soc = None
         self.last_plan = None
@@ -7524,11 +7637,8 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Clearing the ad-hoc deadline (%s) of a window that is no longer active",
                     self._adhoc_reason,
                 )
-                self._adhoc_until = None
-                self._adhoc_reason = None
-                self._adhoc_target_soc = None
-                self._adhoc_allow_grid_charge = False
-                self._adhoc_floor_cap_soc = None
+                self._clear_adhoc_window()
+                self.override_soc = self._override_deferred_soc
                 self._persist_state()
             else:
                 _LOGGER.debug("Window end without an active window - nothing to reset")
@@ -7578,7 +7688,8 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.target_reached = False
             self.initial_calculated_soc = None  # Reset initial SOC for next charging period
             self.minimum_calculated_soc = None  # Reset minimum SOC for next charging period
-            self.override_soc = None  # Clear override when window ends
+            # Used up with its window; one kept back for the night comes back
+            self.override_soc = self._override_deferred_soc
             self.last_plan = None
             self._conflict_prices_source = None
             self.planned_charge_power_w = None
@@ -7591,12 +7702,7 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._window_started_at = None
             self._discharge_block_logged = None
             # Whatever this window was, the next one is decided from scratch
-            self._adhoc_until = None
-            self._adhoc_reason = None
-            self._adhoc_target_soc = None
-            self._adhoc_allow_grid_charge = False
-            self._adhoc_floor_cap_soc = None
-            self._rescue_stage = 0
+            self._clear_adhoc_window()
             # A failed reset is retried until the inverter is back at its
             # original settings; original_min_soc is kept for that (F3).
             # _reset_settings marks and schedules that itself.
@@ -7985,7 +8091,10 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # a retry needs them otherwise.
         if ok:
             self.original_min_soc = None
-            self.override_soc = None  # Clear override when resetting
+            # Used up as well - except one kept for the next scheduled window,
+            # which a late reset retry must not swallow. An ad-hoc window still
+            # flagged here is interrupted by an unload, not over.
+            self.override_soc = self._override_deferred_soc if self._adhoc_until is None else None
             # The inverter is back at its original floor, so the raised one is
             # gone too - it must never survive into another window (plan 009).
             self._window_floor_soc = None
@@ -8125,8 +8234,11 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.initial_calculated_soc is not None:
             calculated_soc = self.initial_calculated_soc
             _LOGGER.debug("Using stored initial SOC: %.1f%%", calculated_soc)
-            if self._planner_mode_is_bridge and not self.is_discharge_mode:
-                # Solcast updates overnight: replan on every poll, target only rises
+            if (self._planner_mode_is_bridge and not self.is_discharge_mode
+                    and self._adhoc_until is None):
+                # Solcast updates overnight: replan on every poll, target only rises.
+                # An ad-hoc window keeps the target it was given: the plan for the
+                # night would turn a hold into a purchase.
                 calculated_soc = await self._replan_in_window(calculated_soc)
         else:
             # Fallback: recalculate if initial calculation failed. The forecast is
@@ -9801,9 +9913,26 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async def _on_backup_mode_change(
             event: Event[EventStateChangedData],
         ) -> None:
+            self._cancel_backup_grace()
             if not self.is_enabled:
                 return
+            if self.is_active and self._backup_state_unreadable():
+                # A Kostal's own state sensor goes blank for some seconds at
+                # 03:10 every night. Nothing can be handed back while it is
+                # away, and the refresh stops grid charging meanwhile; the
+                # window ends when the state has not come back by then.
+                _LOGGER.info("Backup mode state is unreadable - waiting before ending the window")
+                self._backup_grace_unsub = async_call_later(
+                    self.hass, COMMUNICATION_NOTICE_GRACE, _still_unreadable
+                )
+                await self.async_request_refresh()
+                return
             _LOGGER.info("Backup mode state changed, re-evaluating window")
+            await self._check_current_window()
+            await self.async_request_refresh()
+
+        async def _still_unreadable(_now: datetime) -> None:
+            self._backup_grace_unsub = None
             await self._check_current_window()
             await self.async_request_refresh()
 
@@ -9814,8 +9943,20 @@ class InverterChargeNightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         _LOGGER.debug("Set up backup mode listener for %s", backup_entity)
 
+    def _backup_state_unreadable(self) -> bool:
+        """The configured island contact says nothing at all."""
+        entity_id = self.config.get(CONF_BACKUP_MODE_ENTITY)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return state is None or state.state in ("unknown", "unavailable")
+
+    def _cancel_backup_grace(self) -> None:
+        if self._backup_grace_unsub is not None:
+            self._backup_grace_unsub()
+            self._backup_grace_unsub = None
+
     def _remove_backup_mode_listener(self) -> None:
         """Remove backup mode listener."""
+        self._cancel_backup_grace()
         if self._backup_mode_listener:
             self._backup_mode_listener()
             self._backup_mode_listener = None
