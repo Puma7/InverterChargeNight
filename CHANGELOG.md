@@ -5,6 +5,41 @@ All notable changes to the **Inverter Charge Night** integration will be documen
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.14.9] - 2026-12-23
+
+A review of the whole integration, before a night finds it.
+
+### Fixed
+
+- **A hold outside the schedule buys nothing.** `block_discharge`, `charge_to` and the high-price
+  rescue open a window with its own target. Snow nights and an override set for the night replaced
+  that target, and the Bridge planner raised it on the next poll, so a hold at 40 % could charge
+  the battery from the grid. The window now keeps the target it was given. An override set
+  beforehand waits for the night instead of being used up; one set during the window still moves it.
+- **A window that was called off stays off.** Switching the integration off or changing the
+  operation mode during such a window left its deadline behind. Switched on again before it, the
+  integration resumed the window, grid charging included.
+- **`charge_to` and `block_discharge` work after `reset_inverter`.** The next window check ended
+  them, because the inverter was still handed back. The scheduled window and the high-price rescue
+  still stay away until then.
+- **The captured charge limit is the one that was set.** A Kostal's register reads the limit in
+  effect: about 50 W at rest, and less than the command near full or in the cold. Captured like
+  that, it was written back at the window end. KOSTAL KORE's record of the last command now
+  decides; without one, a reading only a resting battery gives means no limit. A restore KOSTAL
+  KORE accepted while the BMS allows less counts as restored instead of being repeated.
+- **No notice for the nightly restart at 03:10.** A communication fault is announced once it has
+  lasted a minute, and its end only if it was announced. Grid charging is still stopped at once,
+  and every incident stays in the history. An unconfirmed restore is still announced right away.
+- **The Kostal state as island detection survives 03:10.** The sensor going blank for some seconds
+  ended the running window and started it again. The window now ends when the state is still
+  unreadable after a minute; grid charging stops at once as before.
+- **The plan shown before sunrise uses the right day.** Between the window end and sunrise the
+  preview took today's sunrise for a window ending tomorrow and saw nothing to bridge.
+- **The absolute charge power without a unit.** An entity that reports no unit and a maximum below
+  1000 counts kilowatts, as for the AC charge limit. It was written in watts.
+- **A removed entry takes all its notices with it**, the repair issues for island detection, PV
+  yield and date range and the two notifications included.
+
 ## [3.14.8] - 2026-11-15
 
 A review of what 3.14.6 and 3.14.7 added, before a night finds it.

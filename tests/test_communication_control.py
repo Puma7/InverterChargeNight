@@ -1,4 +1,5 @@
 """Positive stop-path checks and user-visible outage/recovery reporting."""
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
@@ -46,6 +47,10 @@ async def test_missing_channel_pauses_through_surviving_paths_and_reports_recove
                        for d, _, data in seen)
         assert any(d == "switch" and action == "turn_off" for d, action, _ in seen)
         assert not any(action == "turn_on" for _, action, _ in seen)
+        # The stop was immediate; the notice waits for an outage that lasts
+        notify.assert_not_called()
+        co._communication._fault_since -= timedelta(seconds=61)
+        await co._async_update_data()
         if entity == GRID:
             assert "nicht bestätigt" in notify.call_args.args[1]
         else:
@@ -71,6 +76,8 @@ async def test_no_successful_limit_write_is_invented_when_both_paths_are_lost(ri
     hass.states.get(GRID).state = "unavailable"
     hass.services.async_call.side_effect = RuntimeError("device unreachable")
     with patch("homeassistant.components.persistent_notification.async_create") as notify:
+        await co._async_update_data()
+        co._communication._fault_since -= timedelta(seconds=61)
         await co._async_update_data()
     assert co._planned_setpoint_written_w == 5000
     assert co.communication_diagnostics()["stop_confirmed"] is False

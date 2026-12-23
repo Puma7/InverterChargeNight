@@ -13,7 +13,8 @@ guests, a long trip, or a night you want to charge the car instead.
 
 The number **Target SOC override** replaces the planner's target until the window ends. It is
 rounded to a whole percent and kept inside your minimum and maximum SOC. Inside a running window
-it takes effect at once, and it survives a restart.
+it takes effect at once, and it survives a restart. An override set for the night waits while a
+`charge_to`, a `block_discharge` or the high-price rescue runs before it.
 
 ## Snow nights
 

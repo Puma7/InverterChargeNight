@@ -126,8 +126,9 @@ nonsense, ICN:
   still works;
 - never counts a failed write as done, and keeps the captured settings until the clean-up can be
   confirmed;
-- shows one notification per problem (*communication interrupted*, *connection restored*) and
-  counts incidents instead of failed polls.
+- shows one notification per problem (*communication interrupted*, *connection restored*) once it
+  has lasted a minute, and counts incidents instead of failed polls. Shorter ones, like a Kostal's
+  nightly restart at 03:10, are only in the history.
 
 The action `inverter_charge_night.communication_diagnostics` returns the communication state and
 its history without touching the device.

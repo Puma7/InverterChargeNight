@@ -1,7 +1,7 @@
 """Bounded communication incident history, independent of devices and HA I/O."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections.abc import Mapping
 from typing import Any
 
@@ -25,6 +25,10 @@ class CommunicationState:
         self.history: list[dict[str, Any]] = []
         self._announced = False
         self._notice_date: str | None = None
+        # Whether the outage running now has a notice, and since when it runs
+        self.notified = False
+        self._notice_owed = False
+        self._fault_since: datetime | None = None
         if not isinstance(saved, dict):
             return
         for key in ("incidents", "failed_samples"):
@@ -59,15 +63,29 @@ class CommunicationState:
             last = self.history[-1]
             self.faults = tuple(last["faults"])
             self.stop_confirmed = last["stop_confirmed"]
+        # Before 3.14.9 every outage was announced at once
+        notified = saved.get("notified")
+        self.notified = notified if isinstance(notified, bool) else bool(self.faults)
 
-    def observe(self, faults: list[str], now: datetime, stop_confirmed: bool | None = None) -> bool:
-        """Return whether one existing user notification needs updating."""
+    def observe(
+        self, faults: list[str], now: datetime, stop_confirmed: bool | None = None,
+        *, grace: timedelta = timedelta(0),
+    ) -> bool:
+        """Return whether one existing user notification needs updating.
+
+        An outage shorter than ``grace`` is counted and kept in the history,
+        but neither it nor its recovery is announced.
+        """
         if not all(f in FAULT_CODES for f in faults):
             raise ValueError("Unknown communication fault code")
         current = tuple(sorted(set(faults)))
         changed = current != self.faults or (bool(current) and stop_confirmed != self.stop_confirmed)
         if current and not self.faults:
             self.incidents += 1
+        if not current:
+            self._fault_since = None
+        elif self._fault_since is None or not self.faults:
+            self._fault_since = now
         if current:
             self.failed_samples += 1
         else:
@@ -81,7 +99,15 @@ class CommunicationState:
             self.history.append({"time": now.isoformat(), "faults": list(current),
                                  "stop_confirmed": stop_confirmed})
             self.history = self.history[-HISTORY_LIMIT:]
-        return announce
+        if not current:
+            told, self.notified, self._notice_owed = self.notified, False, False
+            return announce and told
+        self._notice_owed = self._notice_owed or announce
+        if not self.notified and self._fault_since is not None and now - self._fault_since < grace:
+            return False
+        due, self._notice_owed = self._notice_owed, False
+        self.notified = self.notified or due
+        return due
 
     def snapshot(self) -> dict[str, Any]:
         """Machine-readable, JSON-safe data without entity IDs or exception text."""
@@ -91,6 +117,7 @@ class CommunicationState:
             "incidents": self.incidents,
             "failed_samples": self.failed_samples,
             "stop_confirmed": self.stop_confirmed,
+            "notified": self.notified,
             "last_success_at": self.last_success_at,
             "history": [{**item, "faults": list(item["faults"])} for item in self.history],
         }
